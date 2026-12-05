@@ -1704,13 +1704,24 @@ func (etlx *ETLX) resolveETLCommandFile(fileRef string, item map[string]any) (st
 	} else if !os.IsNotExist(err) {
 		return "", nil, fmt.Errorf("inspect %q: %w", fileRef, err)
 	}
-
 	var content string
+	/*ext := filepath.Ext(fileRef)
+	if ext == "" {
+		ext = ".py"
+	}*/
 	found := false
 	if value, ok := item[fileRef].(string); ok {
 		content, found = value, true
 	} else if metadata, ok := item["metadata"].(map[string]any); ok {
 		content, found = metadata[fileRef].(string)
+		/*_ext, _ := metadata["ext"].(string)
+		if _ext != "" {
+			ext = _ext
+		}
+		_ext, _ = metadata["extension"].(string)
+		if _ext != "" {
+			ext = _ext
+		}*/
 	}
 	if !found {
 		return "", nil, fmt.Errorf("%q is neither an existing file nor a named text block", fileRef)
@@ -1729,6 +1740,7 @@ func (etlx *ETLX) resolveETLCommandFile(fileRef string, item map[string]any) (st
 		_ = os.Remove(tempFile.Name())
 		return "", nil, fmt.Errorf("close temporary file: %w", err)
 	}
+	//fmt.Println(tempFile.Name(), content)
 	return tempFile.Name(), func() { _ = os.Remove(tempFile.Name()) }, nil
 }
 
@@ -1854,18 +1866,21 @@ func (etlx *ETLX) runConfiguredCommand(sectionKey, itemKey string, item map[stri
 	if len(dateRef) > 0 {
 		command = etlx.ReplaceQueryStringDate(command, dateRef)
 	}
+	command = etlx.ReplaceFileTablePlaceholder("file", command, filePath)
 	args, err := parseETLCommandArgs(command)
 	if err != nil {
 		finishLog(false, err.Error())
 		return logEntry, true, fmt.Errorf("%s command: %w", itemKey, err)
 	}
+	//fmt.Println("CMD ARGS:", command, args)
 	for i := range args {
 		args[i] = etlx.ReplaceFileTablePlaceholder("file", args[i], filePath)
 	}
 	command = strings.Join(args, " ")
 	output, err := exec.Command(args[0], args[1:]...).CombinedOutput()
+	//fmt.Println("OUTPUT:", string(output))
 	logEntry["command"] = command
-	logEntry["file"] = filePath
+	logEntry["filename"] = filePath
 	logEntry["output"] = string(output)
 	if err != nil {
 		finishLog(false, fmt.Sprintf("command failed: %v", err))
