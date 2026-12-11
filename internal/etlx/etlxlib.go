@@ -391,9 +391,9 @@ func (etlx *ETLX) ParseMarkdownToConfig(reader text.Reader, content string) erro
 							current[key] = content.String()
 						}
 					} else if strings.HasPrefix(info, "tf") || strings.HasPrefix(info, "terraform") {
-						key := strings.TrimSpace(strings.TrimPrefix(info, "tf"))
-						if key == "" {
-							key = strings.TrimSpace(strings.TrimPrefix(info, "terraform"))
+						key := strings.TrimSpace(strings.TrimPrefix(info, "terraform"))
+						if strings.HasPrefix(info, "tf") && !strings.HasPrefix(info, "terraform") {
+							key = strings.TrimSpace(strings.TrimPrefix(info, "tf"))
 						}
 						if key == "" {
 							fmt.Printf("missing query name for tf block: %s", content.String())

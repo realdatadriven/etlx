@@ -3,12 +3,19 @@ package etlxlib
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/opentofu/tofu-exec/tfexec"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
@@ -233,6 +240,153 @@ type remoteExecutionJob struct {
 	key           string
 	item          map[string]any
 	md            string
+	hostFromIAC   string
+	iacConfig     string
+	destroyAtEnd  bool
+}
+
+type remoteHost struct {
+	host string
+	port string
+	user string
+	dir  string
+}
+
+func newTofu(dir string) (*tfexec.Tofu, error) {
+	execPath, err := exec.LookPath("tofu")
+	if err != nil {
+		return nil, fmt.Errorf("OpenTofu executable 'tofu' not found: %w", err)
+	}
+	return tfexec.NewTofu(dir, execPath)
+}
+
+func runTofuStep(stdout, stderr *bytes.Buffer, name string, run func() error) error {
+	stdout.Reset()
+	stderr.Reset()
+	if err := run(); err != nil {
+		details := strings.TrimSpace(stderr.String() + "\n" + stdout.String())
+		return fmt.Errorf("tofu %s failed: %w: %s", name, err, details)
+	}
+	return nil
+}
+
+func terraformStringOutput(outputs map[string]tfexec.OutputMeta, name string) (string, error) {
+	output, ok := outputs[name]
+	if !ok {
+		return "", fmt.Errorf("missing required tofu output %q", name)
+	}
+	var value string
+	if err := json.Unmarshal(output.Value, &value); err != nil {
+		return "", fmt.Errorf("tofu output %q must be a string: %w", name, err)
+	}
+	if value == "" {
+		return "", fmt.Errorf("tofu output %q is empty", name)
+	}
+	return value, nil
+}
+
+func provisionRemoteHost(ctx context.Context, itemName, configName, config string) (remoteHost, error) {
+	if itemName == "" || itemName == "." || itemName == ".." || strings.ContainsAny(itemName, `/\`) {
+		return remoteHost{}, fmt.Errorf("invalid IaC remote name %q", itemName)
+	}
+	if strings.TrimSpace(configName) == "" {
+		return remoteHost{}, fmt.Errorf("host_from_iac_conf must name a Terraform configuration")
+	}
+	if strings.TrimSpace(config) == "" {
+		return remoteHost{}, fmt.Errorf("Terraform configuration %q is missing or empty", configName)
+	}
+
+	dir := filepath.Join("tf", itemName)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return remoteHost{}, fmt.Errorf("create Terraform directory %s: %w", dir, err)
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		return remoteHost{}, fmt.Errorf("secure Terraform directory %s: %w", dir, err)
+	}
+	mainFile := filepath.Join(dir, "main.tf")
+	if err := os.WriteFile(mainFile, []byte(config), 0600); err != nil {
+		return remoteHost{}, fmt.Errorf("write Terraform configuration %s: %w", mainFile, err)
+	}
+	if err := os.Chmod(mainFile, 0600); err != nil {
+		return remoteHost{}, fmt.Errorf("secure Terraform configuration %s: %w", mainFile, err)
+	}
+	tofu, err := newTofu(dir)
+	if err != nil {
+		return remoteHost{}, err
+	}
+	var stdout, stderr bytes.Buffer
+	tofu.SetStdout(&stdout)
+	tofu.SetStderr(&stderr)
+	if err := runTofuStep(&stdout, &stderr, "init", func() error {
+		return tofu.Init(ctx)
+	}); err != nil {
+		return remoteHost{}, err
+	}
+	planFile := "etlx.tfplan"
+	if err := runTofuStep(&stdout, &stderr, "plan", func() error {
+		_, err := tofu.Plan(ctx, tfexec.Out(planFile))
+		return err
+	}); err != nil {
+		return remoteHost{}, err
+	}
+	defer os.Remove(filepath.Join(dir, planFile))
+	if err := runTofuStep(&stdout, &stderr, "apply", func() error {
+		return tofu.Apply(ctx, tfexec.DirOrPlan(planFile))
+	}); err != nil {
+		return remoteHost{dir: dir}, err
+	}
+	var outputs map[string]tfexec.OutputMeta
+	if err := runTofuStep(&stdout, &stderr, "output", func() error {
+		outputs, err = tofu.Output(ctx)
+		return err
+	}); err != nil {
+		return remoteHost{dir: dir}, err
+	}
+	host, err := terraformStringOutput(outputs, "public_ip")
+	if err != nil {
+		return remoteHost{dir: dir}, err
+	}
+	user, err := terraformStringOutput(outputs, "ssh_user")
+	if err != nil {
+		return remoteHost{dir: dir}, err
+	}
+	port := "22"
+	for _, name := range []string{"ssh_port", "port"} {
+		if output, ok := outputs[name]; ok {
+			var value string
+			if err := json.Unmarshal(output.Value, &value); err == nil {
+				port = value
+			} else {
+				var number json.Number
+				if err := json.Unmarshal(output.Value, &number); err != nil {
+					return remoteHost{dir: dir}, fmt.Errorf("tofu output %q must be a string or number: %w", name, err)
+				}
+				port = number.String()
+			}
+			break
+		}
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return remoteHost{dir: dir}, fmt.Errorf("tofu SSH port %q must be between 1 and 65535", port)
+	}
+	return remoteHost{host: host, port: port, user: user, dir: dir}, nil
+}
+
+func destroyRemoteHost(ctx context.Context, dir string) error {
+	tofu, err := newTofu(dir)
+	if err != nil {
+		return err
+	}
+	var stdout, stderr bytes.Buffer
+	tofu.SetStdout(&stdout)
+	tofu.SetStderr(&stderr)
+	if err := runTofuStep(&stdout, &stderr, "destroy", func() error {
+		return tofu.Destroy(ctx)
+	}); err != nil {
+		return fmt.Errorf("destroy Terraform resources in %s: %w", dir, err)
+	}
+	return nil
 }
 
 func runRemoteJobs(jobs []remoteExecutionJob, fn func(remoteExecutionJob) error) error {
@@ -253,12 +407,13 @@ func runRemoteJobs(jobs []remoteExecutionJob, fn func(remoteExecutionJob) error)
 		wg.Wait()
 		close(results)
 	}()
+	var firstErr error
 	for err := range results {
-		if err != nil {
-			return err
+		if err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	return nil
+	return firstErr
 }
 
 func (etlx *ETLX) RunREMOTE(dateRef []time.Time, conf map[string]any, extraConf map[string]any, keys ...string) ([]map[string]any, error) {
@@ -407,28 +562,55 @@ func (etlx *ETLX) RunREMOTE(dateRef []time.Time, conf map[string]any, extraConf 
 				return processLogs, nil
 			}
 		}
-		host, ok := itemMetadata.(map[string]any)["host"].(string)
+		itemMetadataMap, ok := itemMetadata.(map[string]any)
 		if !ok {
 			continue
+		}
+		host, _ := itemMetadataMap["host"].(string)
+		hostFromIAC := ""
+		useIAC := host == ""
+		if useIAC {
+			rawHostFromIAC, configured := itemMetadataMap["host_from_iac_conf"]
+			if !configured {
+				continue
+			}
+			var valid bool
+			hostFromIAC, valid = rawHostFromIAC.(string)
+			if !valid || strings.TrimSpace(hostFromIAC) == "" {
+				return nil, fmt.Errorf("host_from_iac_conf must name a Terraform configuration in %s section %s", key, itemKey)
+			}
 		}
 		port := "22"
-		if p, ok := itemMetadata.(map[string]any)["port"]; ok {
+		if p, ok := itemMetadataMap["port"]; ok {
 			port = fmt.Sprintf("%v", p)
 		}
-		user, _ := itemMetadata.(map[string]any)["user"].(string)
-		keyFile, ok := itemMetadata.(map[string]any)["key"].(string)
-		if !ok {
+		user, _ := itemMetadataMap["user"].(string)
+		keyFile, ok := itemMetadataMap["key"].(string)
+		if !ok || (useIAC && keyFile == "") {
+			if useIAC {
+				return nil, fmt.Errorf("missing key for IaC remote %s section %s", key, itemKey)
+			}
 			continue
 		}
-		hostKey, ok := itemMetadata.(map[string]any)["host_key"].(string)
-		if !ok {
+		hostKey, ok := itemMetadataMap["host_key"].(string)
+		if !ok || (useIAC && hostKey == "") {
+			if useIAC {
+				return nil, fmt.Errorf("missing host_key for IaC remote %s section %s", key, itemKey)
+			}
 			continue
 		}
-		working_dir, ok := itemMetadata.(map[string]any)["working_dir"].(string)
+		iacConfig := ""
+		if useIAC {
+			iacConfig, ok = item.(map[string]any)[hostFromIAC].(string)
+			if !ok || strings.TrimSpace(iacConfig) == "" {
+				return nil, fmt.Errorf("missing Terraform configuration %q in %s section %s", hostFromIAC, key, itemKey)
+			}
+		}
+		working_dir, ok := itemMetadataMap["working_dir"].(string)
 		if !ok {
 			return nil, fmt.Errorf("no working_dir %s section %s", key, itemKey)
 		}
-		run, ok := itemMetadata.(map[string]any)["run"].([]any)
+		run, ok := itemMetadataMap["run"].([]any)
 		if !ok {
 			return nil, fmt.Errorf("there was not specifc actions to run in %s section %s", key, itemKey)
 		}
@@ -438,11 +620,11 @@ func (etlx *ETLX) RunREMOTE(dateRef []time.Time, conf map[string]any, extraConf 
 		for _, _run := range run {
 			remote_executed = append(remote_executed, _run.(string))
 		}
-		commands, ok := itemMetadata.(map[string]any)["commands"].([]any)
+		commands, ok := itemMetadataMap["commands"].([]any)
 		if !ok {
 			return nil, fmt.Errorf("no commands %s section %s", key, itemKey)
 		}
-		upload_files, ok := itemMetadata.(map[string]any)["upload_files"].([]any)
+		upload_files, ok := itemMetadataMap["upload_files"].([]any)
 		if !ok {
 			upload_files = []any{}
 		}
@@ -451,11 +633,12 @@ func (etlx *ETLX) RunREMOTE(dateRef []time.Time, conf map[string]any, extraConf 
 			return nil, err
 		}
 		upload_files = append(upload_files, map[string]any{"source": _file, "dest": "pipeline.md"})
-		download_files, _ := itemMetadata.(map[string]any)["download_files"].([]any)
-		desc, okDesc := itemMetadata.(map[string]any)["description"].(string)
+		download_files, _ := itemMetadataMap["download_files"].([]any)
+		desc, okDesc := itemMetadataMap["description"].(string)
 		if !okDesc {
 			desc = fmt.Sprintf("%s->%s", key, itemKey)
 		}
+		destroyAtEnd, _ := itemMetadataMap["destroy_at_the_end"].(bool)
 		jobs = append(jobs, remoteExecutionJob{
 			name:          itemKey,
 			host:          host,
@@ -472,9 +655,34 @@ func (etlx *ETLX) RunREMOTE(dateRef []time.Time, conf map[string]any, extraConf 
 			item:          item.(map[string]any),
 			md:            etlx.MD,
 			run:           run,
+			hostFromIAC:   hostFromIAC,
+			iacConfig:     iacConfig,
+			destroyAtEnd:  destroyAtEnd,
 		})
 	}
-	err := runRemoteJobs(jobs, func(job remoteExecutionJob) error {
+	err := runRemoteJobs(jobs, func(job remoteExecutionJob) (jobErr error) {
+		if job.host == "" && job.hostFromIAC != "" {
+			host, err := provisionRemoteHost(context.Background(), job.name, job.hostFromIAC, job.iacConfig)
+			if err != nil {
+				provisionErr := fmt.Errorf("provision IaC host in %s section %s: %w", key, job.name, err)
+				if job.destroyAtEnd && host.dir != "" {
+					if cleanupErr := destroyRemoteHost(context.Background(), host.dir); cleanupErr != nil {
+						return errors.Join(provisionErr, fmt.Errorf("cleanup IaC host in %s section %s: %w", key, job.name, cleanupErr))
+					}
+				}
+				return provisionErr
+			}
+			job.host = host.host
+			job.port = host.port
+			job.user = host.user
+			if job.destroyAtEnd {
+				defer func() {
+					if err := destroyRemoteHost(context.Background(), host.dir); err != nil {
+						jobErr = errors.Join(jobErr, fmt.Errorf("cleanup IaC host in %s section %s: %w", key, job.name, err))
+					}
+				}()
+			}
+		}
 		sshInstance, err := NewSSH(fmt.Sprintf(`%s:%s`, job.host, job.port), job.user, job.keyFile, job.hostKey)
 		if err != nil {
 			return fmt.Errorf("SSH connection error in %s section %s: %s", key, job.name, err.Error())

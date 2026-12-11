@@ -43,3 +43,11 @@ examples/saas_model.md
 examples/downloads
 *.exe
 .duckdb
+
+# OpenTofu state and plans may contain sensitive values
+tf/*/.terraform/
+tf/*/*.tfstate
+tf/*/*.tfstate.*
+tf/*/*.tfplan
+tf/*/.terraform.tfstate.lock.info
+tf/*/crash.log

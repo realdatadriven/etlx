@@ -49,6 +49,32 @@ commands:
   - etlx --config pipeline.md --only EXTRACTY,TRFY
 ```
 
+For an IaC-backed remote, install OpenTofu (`tofu`) on the machine running ETLX and provide a named Terraform code block in the same item. ETLX writes it to `tf/SERVER1/main.tf`, runs `tofu init`, `plan`, and `apply`, then connects using the `public_ip` and `ssh_user` outputs (SSH port defaults to 22). `destroy_at_the_end: true` destroys the provisioned resources after the remote work completes; otherwise the state is retained for later runs.
+
+## SERVER1 (IaC-backed)
+```yaml
+name: SERVER1
+host_from_iac_conf: terraform_config
+destroy_at_the_end: false
+key: $HOME/.ssh/id
+host_key: ~/.ssh/known_hosts
+working_dir: $HOME/etlx
+run:
+  - EXTRACTX
+commands:
+  - etlx --config pipeline.md --only EXTRACTX
+```
+
+```terraform terraform_config
+# Define the provider and resources here.
+output "public_ip" {
+  value = aws_instance.server.public_ip
+}
+output "ssh_user" {
+  value = "ubuntu"
+}
+```
+
 ```env .env
 CONN=ETL.db
 ETLX_DEBUG_QUERY=true
