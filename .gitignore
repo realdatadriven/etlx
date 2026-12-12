@@ -51,3 +51,4 @@ tf/*/*.tfstate.*
 tf/*/*.tfplan
 tf/*/.terraform.tfstate.lock.info
 tf/*/crash.log
+tf
