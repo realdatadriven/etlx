@@ -3079,7 +3079,7 @@ func (etlx *ETLX) RunMODEL(dateRef []time.Time, conf map[string]any, extraConf m
 		}
 		app_desc, _ := metadata["description"].(string)
 		version, _ := metadata["version"].(string)
-		err = etlx.LoadOrSyncMenusFromConfig(adminDb, cs_app, database, 1, app_desc, version)
+		err = etlx.LoadOrSyncMenusFromConfig(adminDb, cs_app, database, 1, version, app_desc)
 		if err != nil {
 			// fmt.Printf("%s ERR: loading/syncing menus from config: %s\n", key, err)
 			_log2["success"] = false
