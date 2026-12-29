@@ -422,8 +422,8 @@ active: false
 name: TRANSFORM
 runs_as: ETL
 description: Transforms the inputs into to desrable outputs
-connection: "sqlite3:database/DB_EX_DGOV.db"
-database: "sqlite3:database/DB_EX_DGOV.db"
+connection: "sqlite3:database/sqlite_ex.db"
+database: "sqlite3:database/sqlite_ex.db"
 active: true
 ```
 
